@@ -1,0 +1,104 @@
+name: app-factory-bot
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 */6 * * *"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: app-factory-bot
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    env:
+      MAIN_REPO: bartowski/Qwen2.5-Coder-7B-Instruct-abliterated-GGUF
+      MAIN_QUANT: Q4_K_M
+      LLAMA_CACHE: ${{ github.workspace }}/.model-cache
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Configure git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Install pyzipper
+        run: pip install pyzipper
+
+      # ---- llama.cpp ----
+      - name: Restore llama.cpp build
+        id: llama-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: llama.cpp/build/bin
+          key: llama-bin-avx2-v1
+
+      - name: Build llama.cpp
+        if: steps.llama-cache.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 https://github.com/ggml-org/llama.cpp
+          cd llama.cpp
+          cmake -B build -DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON \
+                -DLLAMA_CURL=ON -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --target llama-server -j 4
+
+      - name: Save llama.cpp build
+        if: steps.llama-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: llama.cpp/build/bin
+          key: llama-bin-avx2-v1
+
+      # ---- النموذج ----
+      - name: Restore model
+        id: model-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .model-cache
+          key: model-coder7b-q4-v1
+
+      - name: Start llama-server
+        run: |
+          sudo apt-get install -y libcurl4-openssl-dev >/dev/null 2>&1 || true
+          nohup ./llama.cpp/build/bin/llama-server \
+            -hf "$MAIN_REPO:$MAIN_QUANT" \
+            --host 127.0.0.1 --port 8080 \
+            -c 8192 -t 4 -np 1 --jinja --alias qwen > llama.log 2>&1 &
+          for i in $(seq 1 240); do
+            if curl -sf http://127.0.0.1:8080/health >/dev/null; then echo "server ready"; exit 0; fi
+            sleep 5
+          done
+          echo "server failed to start"; tail -n 50 llama.log; exit 1
+
+      - name: Save model cache
+        if: steps.model-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .model-cache
+          key: model-coder7b-q4-v1
+
+      # ---- البوت ----
+      - name: Run bot
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          GH_PAT: ${{ secrets.GH_PAT }}
+          BUILDER_REPO: ${{ vars.BUILDER_REPO }}
+          ALLOWED_USERS: ${{ vars.ALLOWED_USERS }}
+          MAX_BUILDS: "1"
+          PERSIST_STATE: "0"   # مستودع عام: لا تحفظ محادثات المستخدمين. اجعلها "1" في مستودع خاص
+          BOT_MAX_MINUTES: "340"
+          PYTHONUNBUFFERED: "1"
+        run: python3 bot-repo/bot.py
+
+      - name: Server log (tail)
+        if: always()
+        run: tail -n 40 llama.log || true
