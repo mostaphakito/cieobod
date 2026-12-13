@@ -199,7 +199,12 @@ def sh(*args):
     return subprocess.run(args, cwd=ROOT, capture_output=True, text=True)
 
 
+PERSIST = os.environ.get("PERSIST_STATE", "1") != "0"
+
+
 def git_sync():
+    if not PERSIST:
+        return
     with LOCK:
         DIRTY[0] = False
         LAST_SYNC[0] = time.time()
