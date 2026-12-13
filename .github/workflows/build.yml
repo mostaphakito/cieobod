@@ -1,0 +1,116 @@
+name: build-apk
+run-name: build ${{ inputs.request_id }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      request_id:
+        description: "معرّف الطلب (hex)"
+        required: true
+      config_b64:
+        description: "مواصفات التطبيق JSON بصيغة base64"
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    env:
+      RID: ${{ inputs.request_id }}
+      CONFIG_B64: ${{ inputs.config_b64 }}
+    steps:
+      - name: Validate request id
+        run: |
+          [[ "$RID" =~ ^[a-f0-9]{8,16}$ ]] || { echo "bad request id"; exit 1; }
+
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Create Flutter project
+        run: |
+          flutter --version 2>&1 | tee -a build.log
+          flutter create --org com.botapps --project-name "app_${RID}" \
+            --platforms android --no-pub app 2>&1 | tail -n 5 | tee -a build.log
+
+      - name: Customize from config
+        run: python3 builder-repo/scripts/make_app.py app 2>&1 | tee -a build.log
+
+      - name: Signing key
+        run: |
+          mkdir -p ~/.android
+          rm -f ~/.android/debug.keystore
+          keytool -genkeypair -keystore ~/.android/debug.keystore \
+            -storepass android -keypass android -alias androiddebugkey \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=BotApps, O=BotApps, C=US" 2>&1 | tee -a build.log
+
+      - name: Build APK
+        working-directory: app
+        run: |
+          flutter pub get 2>&1 | tail -n 20 | tee -a ../build.log
+          flutter build apk --release --target-platform android-arm64 2>&1 | tee -a ../build.log
+
+      - name: Collect outputs
+        run: |
+          mkdir -p out/apk out/keys out/src
+          cp app/build/app/outputs/flutter-apk/app-release.apk out/apk/app.apk
+          cp ~/.android/debug.keystore out/keys/release.keystore
+          {
+            echo "ملف توقيع التطبيق (release.keystore)"
+            echo "كلمة سر الملف: android"
+            echo "الاسم المستعار (alias): androiddebugkey"
+            echo "كلمة سر المفتاح: android"
+            echo
+            echo "احتفظ بالملف: التحديثات المستقبلية تحتاج التوقيع بنفس المفتاح."
+            echo
+            keytool -list -v -keystore ~/.android/debug.keystore -storepass android 2>/dev/null | grep -E "Owner|Valid|SHA" || true
+          } > out/keys/README.txt
+          cp -r app/lib app/pubspec.yaml out/src/
+
+      - name: Log tail
+        if: always()
+        run: tail -n 300 build.log > build_tail.log 2>/dev/null || echo "no log" > build_tail.log
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apk-${{ inputs.request_id }}
+          path: out/apk/app.apk
+          retention-days: 3
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: keys-${{ inputs.request_id }}
+          path: out/keys/
+          retention-days: 3
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: src-${{ inputs.request_id }}
+          path: out/src/
+          retention-days: 3
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: log-${{ inputs.request_id }}
+          path: build_tail.log
+          retention-days: 3
+          if-no-files-found: ignore
